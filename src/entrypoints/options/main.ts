@@ -39,7 +39,10 @@ async function main() {
       else b.removeAttribute('aria-current');
     }
     location.hash = tab;
-    await VIEWS[tab](content);
+    // A new element per view: a slow earlier view or its listeners can not touch this one.
+    const view = h('div');
+    content.replaceChildren(view);
+    await VIEWS[tab](view);
   };
   for (const tab of Object.keys(VIEWS) as Tab[]) {
     nav.append(
