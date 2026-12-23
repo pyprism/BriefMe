@@ -32,8 +32,9 @@ function teardown(): void {
 }
 
 async function mount(): Promise<SummaryView> {
-  teardown();
   const settings = await loadSettings();
+  // After the await, so two quick triggers can not leave two overlays.
+  teardown();
   hostEl = document.createElement('div');
   hostEl.id = HOST_ID;
   document.documentElement.append(hostEl);
