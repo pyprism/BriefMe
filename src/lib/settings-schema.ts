@@ -1,4 +1,4 @@
-import { normalizeBaseUrl, parseList } from './url';
+import { normalizeBaseUrl, normalizeSite, parseList } from './url';
 
 export type BuiltinStyle = 'tldr' | 'bullets' | 'detailed' | 'facts' | 'eli5' | 'entities' | 'bias';
 export type StyleId = BuiltinStyle | `custom:${string}`;
@@ -47,6 +47,8 @@ export interface Settings {
   theme: Theme;
   position: Position;
   uiMode: UiMode;
+  /** The toolbar button, shortcut and menu add pages to a queue instead of showing them. */
+  queueMode: boolean;
   denyList: string[];
   allowList: string[];
   autoSummarize: boolean;
@@ -89,6 +91,7 @@ export const DEFAULT_SETTINGS: Settings = {
   theme: 'auto',
   position: 'top-right',
   uiMode: 'overlay',
+  queueMode: false,
   denyList: [],
   allowList: [],
   autoSummarize: false,
@@ -138,6 +141,9 @@ const strList = (value: unknown): string[] =>
     : typeof value === 'string'
       ? parseList(value)
       : [];
+
+/** Entries that are not a host are kept as typed, so nothing the user wrote disappears. */
+const siteList = (value: unknown): string[] => strList(value).map((v) => normalizeSite(v) ?? v);
 
 export function isCustomStyle(style: string): style is `custom:${string}` {
   return style.startsWith('custom:');
@@ -203,10 +209,11 @@ export function validateSettings(input: Partial<Settings>): {
       d.position,
     ),
     uiMode: oneOf(input.uiMode, ['overlay', 'sidepanel'], d.uiMode),
-    denyList: strList(input.denyList),
-    allowList: strList(input.allowList),
+    queueMode: input.queueMode === true,
+    denyList: siteList(input.denyList),
+    allowList: siteList(input.allowList),
     autoSummarize: input.autoSummarize === true,
-    autoSites: strList(input.autoSites),
+    autoSites: siteList(input.autoSites),
     siteModels: typeof input.siteModels === 'string' ? input.siteModels : '',
     customPrompts,
     fallbackEnabled: input.fallbackEnabled === true,
