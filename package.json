@@ -19,7 +19,7 @@
     "format": "prettier --write .",
     "test": "vitest run",
     "test:e2e": "playwright test",
-    "test:firefox": "npm run build:firefox -- --silent && vitest run --config vitest.firefox.config.ts",
+    "test:firefox": "npm run --silent build:firefox && vitest run --config vitest.firefox.config.ts",
     "postinstall": "wxt prepare"
   },
   "devDependencies": {
