@@ -229,6 +229,9 @@ pre.cmd {
   color: var(--muted);
   font-size: 13px;
 }
+.item .url {
+  overflow-wrap: anywhere;
+}
 .item .body {
   margin-top: 8px;
   padding: 8px 12px;
