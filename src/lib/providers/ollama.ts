@@ -55,7 +55,10 @@ export class OllamaProvider implements LLMProvider {
       stream: true,
       options: { temperature: req.temperature, num_ctx: req.numCtx },
     };
-    if (req.keepAlive) body.keep_alive = req.keepAlive;
+    // Ollama reads a string as a duration with a unit; plain numbers such as -1 must be numbers.
+    if (req.keepAlive) {
+      body.keep_alive = /^-?\d+$/.test(req.keepAlive) ? Number(req.keepAlive) : req.keepAlive;
+    }
     if (req.json) body.format = 'json';
 
     const optional: Record<string, unknown> = req.thinking === false ? { think: false } : {};
