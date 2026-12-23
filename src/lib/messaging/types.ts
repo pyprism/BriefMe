@@ -69,7 +69,11 @@ export type ExtractResponse = { article: Article } | { error: ErrorInfo };
 export type RuntimeMessage =
   | { type: 'briefme:open-options' }
   | { type: 'briefme:auto' }
-  | { type: 'briefme:panel-retry'; tabId: number };
+  | { type: 'briefme:panel-retry'; tabId: number }
+  | { type: 'briefme:queue-cancel'; id: string }
+  | { type: 'briefme:queue-retry'; id: string }
+  /** Resume waiting jobs, for example after the background was stopped. */
+  | { type: 'briefme:queue-wake' };
 
 /** One job slot per browser window, so panels in different windows do not see each other's jobs. */
 export const PANEL_JOB_PREFIX = 'panelJob:';
