@@ -99,7 +99,7 @@ export async function postJson(
     );
   if (Object.keys(optional).length === 0) return send(body);
   const res = await send({ ...body, ...optional });
-  if (res.status !== 400) return res;
+  if (res.status !== 400 && res.status !== 422) return res;
   await res.body?.cancel().catch(() => {});
   return send(body);
 }
