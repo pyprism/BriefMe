@@ -32,7 +32,7 @@ let chain: Promise<unknown> = Promise.resolve();
  * Run a storage read-modify-write one at a time. Web Locks serialize across the background
  * worker and extension pages; the promise chain covers browsers without them.
  */
-function exclusive<T>(task: () => Promise<T>): Promise<T> {
+export function exclusive<T>(task: () => Promise<T>): Promise<T> {
   const run = () => {
     const locks = (globalThis.navigator as Navigator | undefined)?.locks;
     return locks ? locks.request(LOCK_NAME, task) : task();
