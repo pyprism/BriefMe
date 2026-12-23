@@ -37,6 +37,8 @@ let maxInFlight = 0;
 let replyDelayMs = 0;
 let slowStarted = false;
 let slowClosed = false;
+/** Summaries stream one piece and then stay open. */
+let trickle = false;
 
 const chatCalls = () => ollama.requests.filter((r) => r.url === '/api/chat').length;
 
@@ -96,6 +98,11 @@ test.beforeAll(async () => {
       }
       return;
     }
+    if (trickle) {
+      res.writeHead(200);
+      res.write(JSON.stringify({ message: { content: 'Partial text ' } }) + '\n');
+      return;
+    }
     inFlight++;
     maxInFlight = Math.max(maxInFlight, inFlight);
     res.on('close', () => inFlight--);
@@ -139,6 +146,7 @@ test.beforeEach(() => {
   inFlight = 0;
   maxInFlight = 0;
   replyDelayMs = 0;
+  trickle = false;
 });
 
 test('summarizes a page into the overlay and shows reading stats', async () => {
@@ -311,6 +319,7 @@ test('first-run wizard saves an OpenAI-compatible server and its type', async ()
     await page.getByRole('button', { name: 'Next' }).click();
     await page.getByRole('button', { name: 'vendor/model-a' }).click();
     await page.getByRole('button', { name: 'Next' }).click();
+    await page.locator('#f-queueMode').check();
     await page.getByRole('button', { name: 'Finish' }).click();
     await expect(page.locator('#f-primaryType')).toHaveValue('openai');
     const saved = await worker.evaluate(async () => {
@@ -326,6 +335,7 @@ test('first-run wizard saves an OpenAI-compatible server and its type', async ()
       baseUrl: `${modelsServer.url}/api/v1`,
       model: 'vendor/model-a',
       onboarded: true,
+      queueMode: true,
       key: 'sk-test',
     });
 
@@ -546,6 +556,15 @@ test('side panel page renders a summary job for its own window', async () => {
   );
   await expect(panel.locator('.out').first()).toContainText('Mock summary');
   await expect(panel.locator('.title')).toHaveText('Panel article');
+  // The job holds the page text, so it is removed once taken.
+  await expect
+    .poll(() =>
+      worker.evaluate(
+        async (key) => key in (await chrome.storage.local.get(key)),
+        `panelJob:${windowId}`,
+      ),
+    )
+    .toBe(false);
   await panel.close();
 });
 
@@ -888,4 +907,42 @@ test('the parallel setting lets pages run at the same time', async () => {
   }
   expect(maxInFlight).toBe(2);
   for (const page of pages) await page.close();
+});
+
+test('queue mode summarizes after the tab is closed and lists the result', async () => {
+  await configure({ queueMode: true });
+  replyDelayMs = 500;
+  const options = await context.newPage();
+  await options.goto(`chrome-extension://${extensionId}/options.html#history`);
+  const page = await openArticle('/article?queued');
+  const url = page.url();
+  // The same path the menu and toolbar take; the click itself cannot be driven from a test.
+  await worker.evaluate(async (pageUrl) => {
+    const [tab] = await chrome.tabs.query({ url: pageUrl.split('?')[0] + '*' });
+    (chrome.action.onClicked as unknown as { dispatch(t: unknown): void }).dispatch(tab);
+  }, url);
+  await expect(options.getByRole('heading', { name: 'Queue' })).toBeVisible();
+  await page.close();
+  await expect(options.locator('.item .url', { hasText: url })).toBeVisible();
+  await expect(options.getByRole('heading', { name: 'Queue' })).toBeHidden();
+  await options.getByRole('button', { name: 'Show' }).click();
+  await expect(options.locator('.item .body')).toContainText('Mock summary');
+  expect(chatCalls()).toBe(1);
+  await options.close();
+});
+
+test('Stop keeps the partial text, and a new run streams again', async () => {
+  trickle = true;
+  await configure({});
+  const page = await openArticle();
+  await runOn(page);
+  const out = page.locator('#briefme-root .out').first();
+  await expect(out).toContainText('Partial text');
+  await page.locator('#briefme-root button', { hasText: 'Stop' }).click();
+  await expect(page.locator('#briefme-root .spin')).toHaveCount(0);
+  await expect(out).toContainText('Partial text');
+  // The reply never finishes, so this text can only come from live rendering.
+  await page.locator('#briefme-root button', { hasText: 'Regenerate' }).click();
+  await expect(out).toContainText('Partial text');
+  await page.close();
 });
