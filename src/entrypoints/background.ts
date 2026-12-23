@@ -1,6 +1,6 @@
 import { browser, type Browser } from 'wxt/browser';
 import { checkUrl } from '../lib/guard';
-import { LLMError, toErrorInfo, type ErrorInfo } from '../lib/errors';
+import { EmptyReplyError, LLMError, toErrorInfo, type ErrorInfo } from '../lib/errors';
 import { createProvider } from '../lib/providers/factory';
 import { effectiveSettings, hasOrigin } from '../lib/providers/runtime';
 import {
@@ -15,22 +15,27 @@ import {
   type TabMessage,
 } from '../lib/messaging/types';
 import { t } from '../lib/i18n';
+import { decodeHtml } from '../lib/decode';
 import { openPanelOnClick, resolvePanelOpen, type PanelOpen } from '../lib/panel';
-import { pickModel, type Settings } from '../lib/settings-schema';
+import { pickModel, type Settings, type StyleId } from '../lib/settings-schema';
+import type { Article } from '../lib/extract/types';
 import { addHistory, addStats, findCached, hashKey } from '../lib/storage/history';
-import { loadSecrets, loadSettings } from '../lib/storage/settings';
+import { clearPanelJobs, loadSecrets, loadSettings } from '../lib/storage/settings';
+import { enqueue } from '../lib/storage/queue';
+import { createQueueRunner } from '../lib/queue-runner';
 import { chunkBudget, estimateTokens, readingMinutes } from '../lib/summarize/chunker';
 import { cacheKeyParts } from '../lib/summarize/cache-key';
 import { buildChatMessages } from '../lib/summarize/prompts';
 import { runSummary } from '../lib/summarize/run';
 import { Gate } from '../lib/gate';
-import { hostInList, hostOf, originPattern } from '../lib/url';
+import { hostInList, hostOf, normalizeSite, originPattern } from '../lib/url';
 
 type Port = Browser.runtime.Port;
 
 const MENU_PAGE = 'briefme-page';
 const MENU_SELECTION = 'briefme-selection';
 const MENU_LINK = 'briefme-link';
+const MENU_QUEUE = 'briefme-queue';
 const KEEPALIVE_MS = 20_000;
 
 /** One model request at a time by default; later ones wait here, not on the server. */
@@ -49,6 +54,10 @@ function sidePanelSupported(): boolean {
 /** Last known display mode, so the toolbar click can open the panel before any await. */
 let uiModeCache: Settings['uiMode'] | null = null;
 
+/** In queue mode a click must not open the side panel. */
+const clickMode = (s: Partial<Settings>): Settings['uiMode'] =>
+  s.queueMode ? 'overlay' : (s.uiMode ?? 'overlay');
+
 /**
  * Browsers only allow opening the side panel while the click is still being handled, so this is
  * called synchronously from the event listener, using the cached mode.
@@ -58,7 +67,7 @@ function openPanelNow(tab: Browser.tabs.Tab): Promise<PanelOpen> {
     cachedMode: uiModeCache,
     supported: sidePanelSupported(),
     tabId: tab.id,
-    loadMode: () => loadSettings().then((settings) => settings.uiMode),
+    loadMode: () => loadSettings().then(clickMode),
     open: openSidePanel,
     remember: (mode) => (uiModeCache = mode),
   });
@@ -80,14 +89,18 @@ async function inject(tabId: number): Promise<void> {
   });
 }
 
-async function badge(tabId: number | undefined, title: string): Promise<void> {
+/** Flash a mark on the toolbar button. The tab may be closed by then, so failures are ignored. */
+async function badge(tabId: number | undefined, title: string, ok = false): Promise<void> {
   if (tabId === undefined) return;
-  await browser.action.setBadgeText({ tabId, text: '!' });
-  await browser.action.setBadgeBackgroundColor({ tabId, color: '#c0392b' });
-  await browser.action.setTitle({ tabId, title });
+  const ignore = () => {};
+  await browser.action.setBadgeText({ tabId, text: ok ? '✓' : '!' }).catch(ignore);
+  await browser.action
+    .setBadgeBackgroundColor({ tabId, color: ok ? '#1a7f37' : '#c0392b' })
+    .catch(ignore);
+  await browser.action.setTitle({ tabId, title }).catch(ignore);
   setTimeout(() => {
-    void browser.action.setBadgeText({ tabId, text: '' });
-    void browser.action.setTitle({ tabId, title: t('actionTitle') });
+    void browser.action.setBadgeText({ tabId, text: '' }).catch(ignore);
+    void browser.action.setTitle({ tabId, title: t('actionTitle') }).catch(ignore);
   }, 5000);
 }
 
@@ -110,10 +123,38 @@ async function writePanelJob(
   await browser.storage.local.set({ [panelJobKey(tab.windowId)]: full });
 }
 
+/** Take the page text now and summarize it later; the tab can be closed once the mark shows. */
+async function queueTab(tabId: number): Promise<void> {
+  try {
+    await inject(tabId);
+    const res = (await browser.tabs.sendMessage(tabId, {
+      type: 'briefme:extract',
+      useSelection: true,
+    } satisfies TabMessage)) as ExtractResponse;
+    if ('error' in res) {
+      await badge(tabId, t(`err_${res.error.kind}`, res.error.message));
+      return;
+    }
+    await enqueue(res.article);
+    await badge(tabId, t('queuedTitle'), true);
+    void queue.pump();
+  } catch (error) {
+    await badge(tabId, error instanceof Error ? error.message : String(error));
+  }
+}
+
 /** Entry point for icon click, shortcut, context menu and auto-summarize. */
 async function summarizeTab(
   tab: Browser.tabs.Tab,
-  opts: { onlyIfReaderable?: boolean; panelOpened?: Promise<PanelOpen>; force?: boolean } = {},
+  opts: {
+    onlyIfReaderable?: boolean;
+    panelOpened?: Promise<PanelOpen>;
+    force?: boolean;
+    /** A direct user action, which queue mode applies to. */
+    queueable?: boolean;
+    /** Queue even when queue mode is off. */
+    queue?: boolean;
+  } = {},
 ): Promise<void> {
   const tabId = tab.id;
   if (tabId === undefined) return;
@@ -124,9 +165,10 @@ async function summarizeTab(
   }
   const guard = checkUrl(tab.url, settings);
   if (!guard.ok) {
-    await badge(tabId, t(`guard_${guard.reason}`));
+    if (!opts.onlyIfReaderable) await badge(tabId, t(`guard_${guard.reason}`));
     return;
   }
+  if (opts.queue || (opts.queueable && settings.queueMode)) return queueTab(tabId);
 
   let usePanel = settings.uiMode === 'sidepanel' && sidePanelSupported() && !opts.onlyIfReaderable;
   if (usePanel) {
@@ -184,11 +226,23 @@ async function summarizeLink(tab: Browser.tabs.Tab | undefined, linkUrl: string)
 
     const res = await fetch(linkUrl, { credentials: 'omit' });
     if (!res.ok) throw new LLMError('server', `HTTP ${res.status} ${linkUrl}`, res.status);
-    const html = (await res.text()).slice(0, MAX_LINK_BYTES);
+    // A redirect may lead to an excluded site.
+    const finalUrl = res.url || linkUrl;
+    const landed = checkUrl(finalUrl, settings);
+    if (!landed.ok)
+      return void (await showError(tabId, {
+        kind: 'blocked',
+        message: t(`guard_${landed.reason}`),
+      }));
+    const type = res.headers.get('content-type') ?? '';
+    if (type && !/html|text\//i.test(type)) {
+      return void (await showError(tabId, { kind: 'no-content', message: type }));
+    }
+    const html = decodeHtml(await res.arrayBuffer(), type).slice(0, MAX_LINK_BYTES);
     const extracted = (await browser.tabs.sendMessage(tabId, {
       type: 'briefme:extract-html',
       html,
-      url: linkUrl,
+      url: finalUrl,
     } satisfies TabMessage)) as ExtractResponse;
     if ('error' in extracted) return void (await showError(tabId, extracted.error));
     await browser.tabs.sendMessage(tabId, {
@@ -196,7 +250,9 @@ async function summarizeLink(tab: Browser.tabs.Tab | undefined, linkUrl: string)
       article: extracted.article,
     } satisfies TabMessage);
   } catch (error) {
-    await showError(tabId, toErrorInfo(error)).catch(() => {});
+    const info = toErrorInfo(error);
+    // Without a content script (browser pages) the toolbar mark is the only feedback.
+    await showError(tabId, info).catch(() => badge(tabId, info.message));
   }
 }
 
@@ -219,7 +275,7 @@ async function doSyncAutoScripts(): Promise<void> {
     const settings = await loadSettings();
     const patterns: string[] = [];
     if (settings.autoSummarize && settings.onboarded) {
-      for (const site of new Set(settings.autoSites)) {
+      for (const site of new Set(settings.autoSites.filter(normalizeSite))) {
         const pattern = sitePattern(site);
         if (await browser.permissions.contains({ origins: [pattern] }).catch(() => false)) {
           patterns.push(pattern);
@@ -292,28 +348,38 @@ const entityLabels = () =>
     ]),
   );
 
-async function handleSummarize(port: Port, msg: Extract<ClientMessage, { type: 'summarize' }>) {
-  const post = makePoster(port);
-  const controller = new AbortController();
-  port.onDisconnect.addListener(() => controller.abort());
-  const stopKeepAlive = keepAlive();
+interface SummarizeRequest {
+  article: Article;
+  style?: StyleId;
+  language?: string;
+  /** Skip the cache. */
+  refresh?: boolean;
+  /** Move a cached summary to the top of the history, dated now. */
+  touchCached?: boolean;
+  signal: AbortSignal;
+  emit: (msg: ServerMessage) => void;
+}
+
+/** Summarize an article, from the history cache when possible, and record the result. */
+async function summarizeArticle(req: SummarizeRequest): Promise<void> {
+  const { article, signal, emit } = req;
   let releaseSlot: (() => void) | undefined;
   try {
     const loaded = await loadSettings();
     await checkReady(loaded);
     const settings = await effectiveSettings(loaded);
     const secrets = await loadSecrets();
-    const { article } = msg;
-    const style = msg.style ?? settings.style;
-    const language = msg.language ?? settings.language;
+    const style = req.style ?? settings.style;
+    const language = req.language ?? settings.language;
     const model = pickModel(settings, hostOf(article.url), article.text.length);
     const readMinutes = readingMinutes(article.text);
     const key = await hashKey(cacheKeyParts({ article, settings, model, style, language }));
 
-    if (!msg.refresh) {
+    if (!req.refresh) {
       const cached = await findCached(key);
-      if (cached) {
-        post({
+      if (cached?.summary.trim()) {
+        if (req.touchCached) await addHistory({ ...cached, createdAt: Date.now() });
+        emit({
           type: 'done',
           summary: cached.summary,
           model: cached.model,
@@ -327,12 +393,12 @@ async function handleSummarize(port: Port, msg: Extract<ClientMessage, { type: '
     }
 
     modelGate.setLimit(settings.maxParallelRequests);
-    releaseSlot = await modelGate.acquire(controller.signal, (ahead) =>
-      post({ type: 'status', phase: 'queued', ahead }),
+    releaseSlot = await modelGate.acquire(signal, (ahead) =>
+      emit({ type: 'status', phase: 'queued', ahead }),
     );
     // The clock for timeouts and the duration shown start now, not while waiting in the queue.
     const started = Date.now();
-    post({ type: 'status', phase: 'connecting' });
+    emit({ type: 'status', phase: 'connecting' });
     let summary = '';
     // The model that actually wrote the summary: the backup's when it took over.
     let usedModel = model;
@@ -343,14 +409,18 @@ async function handleSummarize(port: Port, msg: Extract<ClientMessage, { type: '
       style,
       language,
       model,
-      signal: controller.signal,
+      signal,
       entityLabels: entityLabels(),
     })) {
       if (event.type === 'token') summary += event.text;
       else if (event.type === 'replace') summary = event.text;
       else if (event.type === 'notice') usedModel = event.notice.model;
-      post(event);
+      // The final pass starts on the primary again; only its notice names the writer.
+      else if (event.type === 'status' && event.phase === 'writing') usedModel = model;
+      emit(event);
     }
+    // A cancelled stream may end without throwing; do not record a partial summary.
+    signal.throwIfAborted();
     const elapsedSec = Math.max(1, Math.round((Date.now() - started) / 1000));
     await addHistory({
       id: crypto.randomUUID(),
@@ -366,7 +436,7 @@ async function handleSummarize(port: Port, msg: Extract<ClientMessage, { type: '
       elapsedSec,
     });
     await addStats(readMinutes * 60 - elapsedSec);
-    post({
+    emit({
       type: 'done',
       summary,
       model: usedModel,
@@ -375,13 +445,39 @@ async function handleSummarize(port: Port, msg: Extract<ClientMessage, { type: '
       elapsedSec,
       tokensEstimate: estimateTokens(article.text),
     });
+  } finally {
+    releaseSlot?.();
+  }
+}
+
+async function handleSummarize(port: Port, msg: Extract<ClientMessage, { type: 'summarize' }>) {
+  const post = makePoster(port);
+  const controller = new AbortController();
+  port.onDisconnect.addListener(() => controller.abort());
+  const stopKeepAlive = keepAlive();
+  try {
+    const { article, style, language, refresh } = msg;
+    await summarizeArticle({
+      article,
+      style,
+      language,
+      refresh,
+      signal: controller.signal,
+      emit: post,
+    });
   } catch (error) {
     if (!controller.signal.aborted) post({ type: 'error', error: toErrorInfo(error) });
   } finally {
-    releaseSlot?.();
     stopKeepAlive();
   }
 }
+
+const queue = createQueueRunner({
+  run: (article, signal) =>
+    summarizeArticle({ article, signal, emit: () => {}, touchCached: true }),
+  limit: async () => (await loadSettings()).maxParallelRequests,
+  hold: keepAlive,
+});
 
 async function handleChat(port: Port, msg: Extract<ClientMessage, { type: 'chat' }>) {
   const post = makePoster(port);
@@ -400,7 +496,7 @@ async function handleChat(port: Port, msg: Extract<ClientMessage, { type: 'chat'
       summary: msg.summary,
       history: msg.history,
       question: msg.question,
-      maxChars: Math.min(settings.maxInputChars, chunkBudget(settings.numCtx)),
+      maxChars: Math.min(settings.maxInputChars, chunkBudget(settings.numCtx, msg.article.text)),
     });
     const provider = createProvider(settings, secrets);
     modelGate.setLimit(settings.maxParallelRequests);
@@ -423,6 +519,7 @@ async function handleChat(port: Port, msg: Extract<ClientMessage, { type: 'chat'
       answer += token;
       post({ type: 'token', text: token });
     }
+    if (!answer.trim()) throw new EmptyReplyError();
     post({
       type: 'done',
       summary: answer,
@@ -449,32 +546,42 @@ export default defineBackground(() => {
       title: t('menuSelection'),
       contexts: ['selection'],
     });
+    browser.contextMenus.create({
+      id: MENU_QUEUE,
+      title: t('menuQueue'),
+      contexts: ['page', 'selection'],
+    });
     browser.contextMenus.create({ id: MENU_LINK, title: t('menuLink'), contexts: ['link'] });
     await syncAutoScripts();
     if (details.reason === 'install') await browser.runtime.openOptionsPage();
   });
 
-  void loadSettings().then((s) => (uiModeCache = s.uiMode));
+  void loadSettings().then((s) => (uiModeCache = clickMode(s)));
   browser.storage.onChanged.addListener((changes) => {
     const next = changes.settings?.newValue as Partial<Settings> | undefined;
-    if (next?.uiMode) uiModeCache = next.uiMode;
+    if (next?.uiMode) uiModeCache = clickMode(next);
     if (changes.settings) void syncAutoScripts();
   });
 
   browser.action.onClicked.addListener((tab) => {
-    void summarizeTab(tab, { panelOpened: openPanelNow(tab) });
+    void summarizeTab(tab, { panelOpened: openPanelNow(tab), queueable: true });
   });
 
-  browser.commands.onCommand.addListener(async (command) => {
+  browser.commands.onCommand.addListener((command, tab) => {
     if (command !== 'summarize') return;
-    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-    if (tab) await summarizeTab(tab);
+    // With the tab given, the side panel can be opened while the key press still counts.
+    if (tab) return void summarizeTab(tab, { panelOpened: openPanelNow(tab), queueable: true });
+    void browser.tabs
+      .query({ active: true, currentWindow: true })
+      .then(([active]) => active && summarizeTab(active, { queueable: true }));
   });
 
   browser.contextMenus.onClicked.addListener((info, tab) => {
     if (info.menuItemId === MENU_LINK && info.linkUrl) void summarizeLink(tab, info.linkUrl);
     else if (tab && (info.menuItemId === MENU_PAGE || info.menuItemId === MENU_SELECTION)) {
-      void summarizeTab(tab, { panelOpened: openPanelNow(tab) });
+      void summarizeTab(tab, { panelOpened: openPanelNow(tab), queueable: true });
+    } else if (tab && info.menuItemId === MENU_QUEUE) {
+      void summarizeTab(tab, { queue: true });
     }
   });
 
@@ -497,13 +604,21 @@ export default defineBackground(() => {
         .get(msg.tabId)
         .then((tab) => summarizeTab(tab, { panelOpened: Promise.resolve('opened'), force: true }))
         .catch(() => {});
-    }
+    } else if (msg?.type === 'briefme:queue-cancel') void queue.cancel(msg.id);
+    else if (msg?.type === 'briefme:queue-retry') void queue.retry(msg.id);
+    else if (msg?.type === 'briefme:queue-wake') void queue.pump();
     return false;
   });
 
   // Auto-summarize runs through a content script registered only for the listed sites, so the
   // worker is not woken on every page load. Keep the registration in step with the settings.
-  browser.runtime.onStartup.addListener(() => void syncAutoScripts());
+  browser.runtime.onStartup.addListener(() => {
+    void syncAutoScripts();
+    void clearPanelJobs();
+  });
   browser.permissions.onAdded.addListener(() => void syncAutoScripts());
   browser.permissions.onRemoved.addListener(() => void syncAutoScripts());
+
+  // Continue jobs left over from before the background was stopped.
+  void queue.pump();
 });
