@@ -12,12 +12,19 @@ async function main() {
   idle.textContent = t('panelIdle');
   document.title = 'BriefMe';
 
-  const settings = await loadSettings();
-  const view = new SummaryView(root, {
-    mode: 'panel',
-    settings,
-    openOptions: () => void browser.runtime.openOptionsPage(),
-  });
+  let view: SummaryView | undefined;
+  /** A fresh view per job, so changed settings and prompts apply without reopening. */
+  const newView = async () => {
+    const settings = await loadSettings();
+    view?.destroy();
+    root.replaceChildren();
+    view = new SummaryView(root, {
+      mode: 'panel',
+      settings,
+      openOptions: () => void browser.runtime.openOptionsPage(),
+    });
+    return view;
+  };
 
   // Each browser window has its own job slot; this panel only reads its own window's.
   // `windows` can be missing in some contexts; then the panel falls back to any window's job.
@@ -26,12 +33,17 @@ async function main() {
   const isOwn = (key: string) => (ownKey ? key === ownKey : key.startsWith(PANEL_JOB_PREFIX));
 
   let lastId = '';
-  const handle = (job: PanelJob | undefined, requireFresh: boolean) => {
+  const handle = async (key: string, job: PanelJob | undefined, requireFresh: boolean) => {
     if (!job || job.id === lastId) return;
+    // The job holds the page text; drop it from storage once taken.
+    void browser.storage.local.remove(key);
     const stamp = Number(job.id.split('-')[0]);
     if (requireFresh && Date.now() - stamp > JOB_MAX_AGE_MS) return;
     lastId = job.id;
     idle.hidden = true;
+    const view = await newView();
+    // A newer job arrived while settings were loading.
+    if (job.id !== lastId) return;
     if (job.article) {
       void view.run(job.article);
     } else if (job.error) {
@@ -45,16 +57,17 @@ async function main() {
     }
   };
 
-  if (ownKey) {
-    const got = await browser.storage.local.get(ownKey);
-    handle(got[ownKey] as PanelJob | undefined, true);
-  }
+  // Listen first, so a job written while the first one is being read is not missed.
   browser.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
     for (const [key, change] of Object.entries(changes)) {
-      if (isOwn(key)) handle(change.newValue as PanelJob | undefined, false);
+      if (isOwn(key)) void handle(key, change.newValue as PanelJob | undefined, false);
     }
   });
+  if (ownKey) {
+    const got = await browser.storage.local.get(ownKey);
+    await handle(ownKey, got[ownKey] as PanelJob | undefined, true);
+  }
 }
 
 void main();
