@@ -1,16 +1,29 @@
+/** Scripts written without spaces between words. */
+const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/gu;
+/** Text a tokenizer splits into many more tokens per character than English. */
+const DENSE = /[^\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}]/gu;
+
 export const estimateTokens = (text: string): number => Math.ceil(text.length / 4);
 
-export const wordCount = (text: string): number => (text.match(/\S+/g) ?? []).length;
+export const wordCount = (text: string): number =>
+  (text.replace(UNSPACED, ' ').match(/\S+/g) ?? []).length;
 
-/** Reading time in minutes at ~230 wpm, minimum 1. */
-export const readingMinutes = (text: string): number =>
-  Math.max(1, Math.round(wordCount(text) / 230));
+/** Reading time in minutes at ~230 wpm (~500 characters for unspaced scripts), minimum 1. */
+export const readingMinutes = (text: string): number => {
+  const unspaced = (text.match(UNSPACED) ?? []).length;
+  return Math.max(1, Math.round(wordCount(text) / 230 + unspaced / 500));
+};
 
 const PROMPT_RESERVE_TOKENS = 1500;
 
-/** Max characters of article text per model call, assuming ~3 chars per token (conservative). */
-export function chunkBudget(numCtx: number): number {
-  return Math.max(2000, Math.floor((numCtx - PROMPT_RESERVE_TOKENS) * 3));
+/**
+ * Max characters of article text per model call. Assumes ~3 chars per token for Latin text and
+ * ~1 for other scripts (Bengali, Chinese, Arabic, ...), mixed by their share of the text.
+ */
+export function chunkBudget(numCtx: number, text = ''): number {
+  const share = text ? (text.match(DENSE) ?? []).length / text.length : 0;
+  const charsPerToken = 3 - 2 * share;
+  return Math.max(2000, Math.floor((numCtx - PROMPT_RESERVE_TOKENS) * charsPerToken));
 }
 
 function splitHard(text: string, max: number): string[] {
@@ -20,7 +33,10 @@ function splitHard(text: string, max: number): string[] {
 }
 
 function splitSentences(text: string, max: number): string[] {
-  const sentences = text.match(/[^.!?]+[.!?]+["')\]]*\s*|[^.!?]+$/g) ?? [text];
+  // Full-width and Indic sentence marks count too. Leading marks stay with the first sentence.
+  const sentences = text.match(/[.!?。！？।]*[^.!?。！？।]+(?:[.!?。！？।]+["')\]]*\s*|$)/g) ?? [
+    text,
+  ];
   const out: string[] = [];
   let current = '';
   for (const sentence of sentences) {
