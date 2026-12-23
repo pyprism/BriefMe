@@ -34,7 +34,7 @@ export function cacheKeyParts(input: CacheKeyInput): string[] {
   const custom = findCustomPrompt(style, settings.customPrompts);
   const instruction = isCustomStyle(style) ? '' : STYLE_INSTRUCTIONS[style];
   return [
-    'v3',
+    'v4',
     article.url,
     article.text,
     settings.primaryType,
