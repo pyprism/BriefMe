@@ -35,6 +35,13 @@ export class LLMError extends Error {
   }
 }
 
+/** The server answered, but with no text. Not a provider outage. */
+export class EmptyReplyError extends LLMError {
+  constructor() {
+    super('server', 'The model returned an empty reply');
+  }
+}
+
 export function toErrorInfo(error: unknown): ErrorInfo {
   if (error instanceof LLMError) return error.toInfo();
   if (error instanceof DOMException && error.name === 'AbortError') {
