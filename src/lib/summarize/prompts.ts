@@ -55,7 +55,7 @@ export function languageLine(language: string): string {
 }
 
 /** Prevent the article from closing the delimiter early. */
-const escapeArticle = (text: string) => text.replace(/<\/?article>/gi, (m) => m.replace('<', '< '));
+const escapeArticle = (text: string) => text.replace(/<(?=\/?\s*article\b)/gi, '< ');
 
 export function fillTemplate(template: string, vars: Record<string, string>): string {
   return template.replace(/\{\{(\w+)\}\}/g, (_, key: string) => vars[key] ?? '');
@@ -83,7 +83,9 @@ export function buildSummaryMessages(input: SummaryPromptInput): ChatMessage[] {
   const builtin = (isCustomStyle(style) ? 'bullets' : style) as BuiltinStyle;
 
   const system = custom?.system || settings.systemPrompt || DEFAULT_SYSTEM;
-  const template = custom?.template || settings.promptTemplate || DEFAULT_TEMPLATE;
+  let template = custom?.template || settings.promptTemplate || DEFAULT_TEMPLATE;
+  // A template without the text would ask the model to summarize nothing.
+  if (!template.includes('{{text}}')) template += '\n\n<article>\n{{text}}\n</article>';
   let instruction = custom ? '' : STYLE_INSTRUCTIONS[builtin];
   if (fromNotes) {
     instruction +=

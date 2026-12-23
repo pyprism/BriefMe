@@ -14,10 +14,11 @@ function download(name: string, text: string, type = 'application/json'): void {
 }
 
 export async function renderPrompts(container: HTMLElement): Promise<void> {
-  const settings = await loadSettings();
-  let prompts = settings.customPrompts;
+  let prompts = (await loadSettings()).customPrompts;
 
   const persist = async () => {
+    // Loaded again so settings saved since this view opened are not overwritten.
+    const settings = await loadSettings();
     const result = validateSettings({ ...settings, customPrompts: prompts });
     prompts = result.settings.customPrompts;
     await saveSettings({ ...settings, customPrompts: prompts, style: result.settings.style });
@@ -79,8 +80,12 @@ export async function renderPrompts(container: HTMLElement): Promise<void> {
           const incoming = (Array.isArray(data) ? data : []) as CustomPrompt[];
           const used = new Set(prompts.map((p) => p.id));
           for (const p of incoming) {
-            let id = String(p.id || 'prompt');
-            while (used.has(id)) id = `${id}-${Math.random().toString(36).slice(2, 6)}`;
+            // Same cleanup as validation, so two IDs can not become equal afterwards.
+            const base = String(p.id || 'prompt').replace(/[^a-z0-9_-]/gi, '') || 'prompt';
+            let id = base.slice(0, 40);
+            while (used.has(id)) {
+              id = `${base.slice(0, 35)}-${Math.random().toString(36).slice(2, 6)}`;
+            }
             used.add(id);
             prompts = [...prompts, { ...p, id }];
           }
