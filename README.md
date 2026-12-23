@@ -15,6 +15,7 @@ Works in Chrome, Edge, Brave and other Chromium browsers, Firefox, and Safari (m
 - Long articles are split into parts and condensed first, so nothing is silently cut off by the model context.
 - Ask follow-up questions about the article.
 - Overlay on the page (draggable, resizable) or a side panel (Chrome, Edge, Firefox).
+- Optional background queue: right-click "Summarize in background" (or turn it on for the toolbar button), close the tab, read the result later under History.
 - Local history with search, cached summaries, and a reading-time-saved counter.
 - Multi-tab digest: pick open tabs and get one briefing.
 - Provider-agnostic: Ollama or any OpenAI-compatible server (LM Studio, llama.cpp, vLLM, OpenRouter, OpenAI), in any combination for primary and backup. The backup is used only if the primary fails. No provider is assumed.
