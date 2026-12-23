@@ -22,11 +22,14 @@ import {
   saveSecrets,
   saveSettings,
 } from '../../lib/storage/settings';
-import { normalizeBaseUrl, originPattern, parseList } from '../../lib/url';
+import { normalizeBaseUrl, normalizeSite, originPattern, parseList } from '../../lib/url';
 import { LANGUAGES } from '../../lib/ui/view';
 import { h } from '../../lib/ui/dom';
 
 type Kind = 'text' | 'password' | 'number' | 'select' | 'checkbox' | 'textarea' | 'list';
+import { listQueue } from '../../lib/storage/queue';
+import type { RuntimeMessage } from '../../lib/messaging/types';
+
 type Key = keyof Settings | keyof Secrets;
 
 interface Field {
@@ -98,6 +101,7 @@ function groups(settings: Settings): Record<string, Field[]> {
         options: sidePanelOk() ? ['overlay', 'sidepanel'] : ['overlay'],
         optionLabel: tl('opt'),
       },
+      { key: 'queueMode', kind: 'checkbox' },
     ],
     privacy: [
       { key: 'denyList', kind: 'list' },
@@ -262,7 +266,9 @@ export async function renderSettings(container: HTMLElement): Promise<void> {
         });
         el.value = String(value ?? '');
         input = el;
-        read = () => (f.kind === 'number' ? Number(el.value) : el.value);
+        // An emptied number field means "use the default", not zero.
+        read = () =>
+          f.kind !== 'number' ? el.value : el.value.trim() ? Number(el.value) : undefined;
       }
     }
     readers.set(f.key, read);
@@ -336,7 +342,11 @@ export async function renderSettings(container: HTMLElement): Promise<void> {
     const urlKey = kind === 'primary' ? 'baseUrl' : 'fallbackBaseUrl';
     const keyKey = kind === 'primary' ? 'authToken' : 'fallbackApiKey';
     const modelKey = kind === 'primary' ? 'model' : 'fallbackModel';
-    const url = normalizeBaseUrl(String(readers.get(urlKey)?.() ?? ''));
+    // Wizard steps do not show every field; hidden ones come from what was already saved.
+    const field = (key: Key): unknown =>
+      readers.get(key)?.() ??
+      (key in secrets ? secrets[key as keyof Secrets] : settings[key as keyof Settings]);
+    const url = normalizeBaseUrl(String(field(urlKey) ?? ''));
     status.className = 'status';
     if (!url) {
       status.className = 'status bad';
@@ -361,10 +371,8 @@ export async function renderSettings(container: HTMLElement): Promise<void> {
       return false;
     }
     status.textContent = t('statusTesting');
-    const token = String(readers.get(keyKey)?.() ?? '');
-    const type = String(
-      readers.get(kind === 'primary' ? 'primaryType' : 'fallbackType')?.() ?? 'openai',
-    ) as ProviderType;
+    const token = String(field(keyKey) ?? '');
+    const type = field(kind === 'primary' ? 'primaryType' : 'fallbackType') as ProviderType;
     const provider: LLMProvider = buildProvider(type, url, token);
     try {
       const models = (await provider.listModels()).map((m) => m.id);
@@ -437,7 +445,9 @@ export async function renderSettings(container: HTMLElement): Promise<void> {
       if (fb) origins.add(fb);
     }
     if (next.autoSummarize)
-      for (const site of next.autoSites) origins.add(`*://*.${site.replace(/^\*\./, '')}/*`);
+      for (const site of next.autoSites) {
+        if (normalizeSite(site)) origins.add(`*://*.${site.replace(/^\*\./, '')}/*`);
+      }
     return [...origins];
   }
 
@@ -451,6 +461,8 @@ export async function renderSettings(container: HTMLElement): Promise<void> {
     // request() must be the first await so it still counts as part of the click.
     const origins = neededOrigins(next.settings);
     if (origins.length) await browser.permissions.request({ origins }).catch(() => false);
+    // Prompts are edited elsewhere; keep what is stored now, not what this page loaded.
+    next.settings.customPrompts = (await loadSettings()).customPrompts;
     await saveSettings(next.settings);
     await saveSecrets(next.secrets);
     settings = next.settings;
@@ -504,6 +516,11 @@ export async function renderSettings(container: HTMLElement): Promise<void> {
     text: t('btnReset'),
     onclick: async () => {
       if (!confirm(t('confirmReset'))) return;
+      // Stop running background jobs before their data is removed.
+      for (const job of await listQueue()) {
+        const msg: RuntimeMessage = { type: 'briefme:queue-cancel', id: job.id };
+        await browser.runtime.sendMessage(msg).catch(() => {});
+      }
       await resetAll();
       location.reload();
     },
@@ -633,7 +650,12 @@ export async function renderSettings(container: HTMLElement): Promise<void> {
             class: 'btn primary',
             text: t('btnFinish'),
             onclick: async () => {
-              if (await saveStep(['style', 'language', 'theme', 'position', 'uiMode'], true))
+              if (
+                await saveStep(
+                  ['style', 'language', 'theme', 'position', 'uiMode', 'queueMode'],
+                  true,
+                )
+              )
                 location.reload();
             },
           }),
