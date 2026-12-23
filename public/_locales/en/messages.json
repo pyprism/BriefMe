@@ -477,7 +477,7 @@
     "message": "Reset all settings"
   },
   "confirmReset": {
-    "message": "Reset all settings and secrets?"
+    "message": "Reset all settings and secrets? Queued background summaries are deleted too."
   },
   "wizardTitle": {
     "message": "Welcome to BriefMe"
@@ -676,5 +676,32 @@
   },
   "help_maxParallelRequests": {
     "message": "How many pages are sent to the model at once. Others wait in BriefMe, so their timeouts only start when their turn comes. Keep 1 for small hardware; raise it only if the server really runs requests in parallel (for Ollama: OLLAMA_NUM_PARALLEL)."
+  },
+  "menuQueue": {
+    "message": "Summarize in background with BriefMe"
+  },
+  "queuedTitle": {
+    "message": "Added to the queue. You can close this tab."
+  },
+  "queueTitle": {
+    "message": "Queue"
+  },
+  "queuePending": {
+    "message": "Waiting"
+  },
+  "queueRunning": {
+    "message": "Summarizing"
+  },
+  "queueFailed": {
+    "message": "Failed"
+  },
+  "field_queueMode": {
+    "message": "Summarize in background"
+  },
+  "help_queueMode": {
+    "message": "The toolbar button and shortcut only take the page text and add it to a queue, so you can close the tab. Results appear under History."
+  },
+  "queueFull": {
+    "message": "The queue is full. Retry or delete jobs under History."
   }
 }
