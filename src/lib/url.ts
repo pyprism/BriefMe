@@ -49,6 +49,20 @@ export function hostInList(host: string, list: string[]): boolean {
   return list.some((p) => hostMatches(host, p));
 }
 
+/**
+ * A site list entry as users type it (URL, host with port or path) reduced to the host.
+ * A leading "*." is kept. Returns null when there is no usable host.
+ */
+export function normalizeSite(entry: string): string | null {
+  let value = entry.trim().toLowerCase();
+  const wildcard = /^([a-z][a-z0-9+.-]*:\/\/)?\*\./.test(value);
+  value = value.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').replace(/^\*\./, '');
+  if (!value) return null;
+  const host = hostOf(`http://${value}`)?.replace(/\.$/, '');
+  if (!host || host.includes('*')) return null;
+  return wildcard ? `*.${host}` : host;
+}
+
 export function parseList(text: string): string[] {
   return text
     .split(/[\n,]/)
