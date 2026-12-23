@@ -3,7 +3,7 @@ import type { Article } from '../../lib/extract/types';
 import { t } from '../../lib/i18n';
 import { renderMarkdown } from '../../lib/markdown';
 import type { ExtractResponse, TabMessage } from '../../lib/messaging/types';
-import { toErrorInfo } from '../../lib/errors';
+import { EmptyReplyError, toErrorInfo } from '../../lib/errors';
 import { createProvider } from '../../lib/providers/factory';
 import { effectiveSettings } from '../../lib/providers/runtime';
 import { collect } from '../../lib/providers/types';
@@ -132,6 +132,11 @@ export async function renderDigest(container: HTMLElement): Promise<void> {
         });
       } catch (error) {
         const info = toErrorInfo(error);
+        // One silent tab must not throw away the others; provider failures still stop here.
+        if (error instanceof EmptyReplyError) {
+          skipped.push({ title, reason: info.message });
+          continue;
+        }
         return setStatus(t(`err_${info.kind}`, info.message), true);
       }
     }
@@ -161,10 +166,15 @@ export async function renderDigest(container: HTMLElement): Promise<void> {
           temperature: settings.temperature,
           numCtx: settings.numCtx,
           thinking: settings.thinking,
+          keepAlive: settings.keepAlive || undefined,
         }),
       );
+      if (!body.trim()) return setStatus(t('err_server'), true);
       const sources = items
-        .map((it, n) => `${n + 1}. [${it.article.title}](${it.article.url})`)
+        .map(
+          (it, n) =>
+            `${n + 1}. [${it.article.title.replace(/[[\]\\]/g, '\\$&')}](<${it.article.url}>)`,
+        )
         .join('\n');
       output.innerHTML = renderMarkdown(
         `${body}\n\n## ${t('digestSources')}\n${sources}${skippedMarkdown()}`,
@@ -194,7 +204,12 @@ export async function renderDigest(container: HTMLElement): Promise<void> {
         h('button', {
           class: 'btn primary',
           text: t('btnBuildDigest'),
-          onclick: () => void build(),
+          onclick: (e: Event) => {
+            const button = e.currentTarget as HTMLButtonElement;
+            button.disabled = true;
+            // build() reaches request() before its first await, so the click still counts.
+            void build().finally(() => (button.disabled = false));
+          },
         }),
       ),
       status,
