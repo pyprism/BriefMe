@@ -12,6 +12,7 @@ import {
 } from '../messaging/types';
 import { BUILTIN_STYLES, type Settings, type StyleId } from '../settings-schema';
 import { historyToMarkdown } from '../storage/history';
+import { markdownFileName } from '../filename';
 import { ICON_CLOSE, ICON_MINIMIZE, ICON_SETTINGS, h, icon } from './dom';
 import { VIEW_CSS, applyStyles } from './styles';
 
@@ -101,7 +102,11 @@ export class SummaryView {
       onchange: () => this.regenerate(),
     });
     this.regenBtn = h('button', { text: t('btnRegenerate'), onclick: () => this.regenerate(true) });
-    this.stopBtn = h('button', { text: t('btnStop'), hidden: true, onclick: () => this.stop() });
+    this.stopBtn = h('button', {
+      text: t('btnStop'),
+      hidden: true,
+      onclick: () => this.stopByUser(),
+    });
     this.metaEl = h('div', { class: 'meta' });
     this.statusEl = h('div', { class: 'status', role: 'status' });
     this.notesEl = h('div');
@@ -114,7 +119,8 @@ export class SummaryView {
       placeholder: t('askPlaceholder'),
       'aria-label': t('askPlaceholder'),
       onkeydown: ((e: KeyboardEvent) => {
-        if (e.key === 'Enter') this.ask();
+        // Enter also confirms a word in input method editors.
+        if (e.key === 'Enter' && !e.isComposing) this.ask();
       }) as EventListener,
     });
     this.askRow = h('div', { class: 'ask hidden' }, this.askInput, this.askBtn);
@@ -216,7 +222,15 @@ export class SummaryView {
     if (opts.mode === 'overlay') {
       this.enableDrag(hdr);
       document.addEventListener('keydown', this.onKey);
-      this.card.addEventListener('keydown', (e) => this.trapTab(e));
+      this.card.addEventListener('keydown', (e) => {
+        this.trapTab(e);
+        // Typing in the overlay must not trigger the page's keyboard shortcuts.
+        e.stopPropagation();
+        this.onKey(e);
+      });
+      for (const type of ['keyup', 'keypress'] as const) {
+        this.card.addEventListener(type, (e) => e.stopPropagation());
+      }
       this.previousFocus = document.activeElement;
       this.card.focus({ preventScroll: true });
     }
@@ -254,7 +268,7 @@ export class SummaryView {
   }
 
   showError(info: ErrorInfo, retry?: () => void): void {
-    this.setBusy(false);
+    this.stop();
     this.statusEl.replaceChildren();
     this.errEl.className = 'err';
     const key = `err_${info.kind}`;
@@ -305,15 +319,7 @@ export class SummaryView {
   private start({ refresh }: { refresh?: boolean }): void {
     if (!this.article) return;
     this.stop();
-    this.text = '';
-    this.chatHistory = [];
-    this.outEl.replaceChildren();
-    this.qaEl.replaceChildren();
-    this.notesEl.replaceChildren();
-    this.errEl.className = 'hidden';
-    this.askRow.classList.add('hidden');
-    this.actionsEl.classList.add('hidden');
-    this.footEl.replaceChildren();
+    this.clearOutput();
     this.setBusy(true);
     this.setStatus(t('statusConnecting'));
 
@@ -340,6 +346,27 @@ export class SummaryView {
       refresh,
     };
     port.postMessage(message);
+  }
+
+  private clearOutput(): void {
+    this.text = '';
+    this.chatHistory = [];
+    this.outEl.replaceChildren();
+    this.qaEl.replaceChildren();
+    this.notesEl.replaceChildren();
+    this.errEl.className = 'hidden';
+    this.askRow.classList.add('hidden');
+    this.actionsEl.classList.add('hidden');
+    this.footEl.replaceChildren();
+  }
+
+  /** Stop button: keep what was written so far and drop the progress indicator. */
+  private stopByUser(): void {
+    this.stop();
+    this.statusEl.replaceChildren(h('span', { text: t('err_aborted') }));
+    if (!this.text) return;
+    this.renderNow();
+    this.actionsEl.classList.remove('hidden');
   }
 
   private stop(): void {
@@ -379,14 +406,14 @@ export class SummaryView {
         this.text = msg.text;
         this.scheduleRender();
         break;
-      case 'notice':
-        this.notesEl.append(
-          h('div', {
-            class: 'note',
-            text: `${t('noticeFallback')} (${t(`err_${msg.notice.reason}`, msg.notice.reason)})`,
-          }),
-        );
+      case 'notice': {
+        // Long articles make one request per part; say it once.
+        const text = `${t('noticeFallback')} (${t(`err_${msg.notice.reason}`, msg.notice.reason)})`;
+        if (![...this.notesEl.children].some((n) => n.textContent === text)) {
+          this.notesEl.append(h('div', { class: 'note', text }));
+        }
         break;
+      }
       case 'truncated':
         this.notesEl.append(
           h('div', { class: 'note', text: `${t('noticeTruncated')} ${msg.kept} / ${msg.total}` }),
@@ -403,7 +430,6 @@ export class SummaryView {
         this.footEl.textContent = `${msg.model} | ${msg.readMinutes} ${t('unitMinRead')} -> ${msg.elapsedSec} ${t('unitSec')} | ~${msg.tokensEstimate} ${t('unitTokens')}`;
         break;
       case 'error':
-        this.port = null;
         this.showError(
           msg.error,
           msg.error.kind === 'aborted' ? undefined : () => this.regenerate(true),
@@ -432,7 +458,9 @@ export class SummaryView {
     this.stopBtn.hidden = !busy;
     this.regenBtn.disabled = busy;
     this.outEl.setAttribute('aria-busy', busy ? 'true' : 'false');
-    if (!busy) clearTimeout(this.renderTimer);
+    if (busy) return;
+    clearTimeout(this.renderTimer);
+    this.renderTimer = undefined;
   }
 
   private scheduleRender(): void {
@@ -528,9 +556,8 @@ export class SummaryView {
   private async copy(button: HTMLButtonElement): Promise<void> {
     try {
       await navigator.clipboard.writeText(this.copyText());
-      const label = button.textContent;
       button.textContent = t('btnCopied');
-      setTimeout(() => (button.textContent = label), 1200);
+      setTimeout(() => (button.textContent = t('btnCopy')), 1200);
     } catch {
       // clipboard blocked by page policy; ignore
     }
@@ -557,13 +584,8 @@ export class SummaryView {
   }
 
   private download(): void {
-    const name =
-      (this.article?.title || 'summary')
-        .replace(/[^\w\- ]+/g, '')
-        .trim()
-        .slice(0, 60) || 'summary';
     const url = URL.createObjectURL(new Blob([this.markdown()], { type: 'text/markdown' }));
-    const a = h('a', { href: url, download: `${name}.md` });
+    const a = h('a', { href: url, download: markdownFileName(this.article?.title ?? '') });
     this.card.append(a);
     a.click();
     a.remove();
@@ -588,7 +610,7 @@ export class SummaryView {
     }
     const utter = new SpeechSynthesisUtterance(this.outEl.innerText || this.text);
     if (this.article?.lang) utter.lang = this.article.lang;
-    utter.onend = () => (this.speakBtn.textContent = t('btnSpeak'));
+    utter.onend = utter.onerror = () => (this.speakBtn.textContent = t('btnSpeak'));
     this.speakBtn.textContent = t('btnStopSpeak');
     speechSynthesis.speak(utter);
   }
@@ -604,7 +626,7 @@ export class SummaryView {
     if (e.key !== 'Tab') return;
     const focusable = Array.from(
       this.card.querySelectorAll<HTMLElement>('button:not([hidden]):not(:disabled),select,input'),
-    ).filter((el) => el.offsetParent !== null || this.card.contains(el));
+    ).filter((el) => el.getClientRects().length > 0);
     const first = focusable[0];
     const last = focusable[focusable.length - 1];
     if (!first || !last) return;
