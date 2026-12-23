@@ -1,5 +1,5 @@
 import type { Article } from '../extract/types';
-import { LLMError } from '../errors';
+import { EmptyReplyError, LLMError } from '../errors';
 import {
   collect,
   type ChatMessage,
@@ -63,7 +63,11 @@ export async function* runSummary(input: RunInput): AsyncGenerator<SummaryEvent>
     text = text.slice(0, settings.maxInputChars);
   }
 
-  const budget = chunkBudget(settings.numCtx);
+  const requireText = (value: string) => {
+    if (!value.trim()) throw new EmptyReplyError();
+  };
+
+  const budget = chunkBudget(settings.numCtx, text);
   let fromNotes = false;
   for (let round = 0; text.length > budget && round < MAX_REDUCE_ROUNDS; round++) {
     const chunks = chunkText(text, budget);
@@ -75,6 +79,8 @@ export async function* runSummary(input: RunInput): AsyncGenerator<SummaryEvent>
       yield* drain();
     }
     text = notes.join('\n\n');
+    // With no notes the next pass would summarize nothing and could make things up.
+    requireText(text);
     fromNotes = true;
   }
   if (text.length > budget) text = text.slice(0, budget);
@@ -91,12 +97,16 @@ export async function* runSummary(input: RunInput): AsyncGenerator<SummaryEvent>
   if (isJsonStyle(style) && !isCustomStyle(style)) {
     const raw = await collect(provider.chat({ ...base, messages, json: true }));
     yield* drain();
+    requireText(raw);
     yield { type: 'replace', text: entitiesToMarkdown(raw, input.entityLabels ?? {}) ?? raw };
     return;
   }
+  let written = '';
   for await (const token of provider.chat({ ...base, messages })) {
+    written += token;
     yield* drain();
     yield { type: 'token', text: token };
   }
   yield* drain();
+  requireText(written);
 }
